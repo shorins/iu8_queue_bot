@@ -131,12 +131,12 @@ async def _edit_queue_with_retry(message: types.Message, text: str, retries: int
 
 
 async def _apply_auto_join_if_ready(message: types.Message, queue_text: str) -> str:
-    rule = get_pending_rule(message.message_id)
+    rule = get_pending_rule(message.chat.id, message.message_id)
     if rule is None:
         return queue_text
 
     if rule.done:
-        complete_or_cancel_rule(message.message_id)
+        complete_or_cancel_rule(message.chat.id, message.message_id)
         return queue_text
 
     if not client_service.queue_contains_user(
@@ -149,11 +149,11 @@ async def _apply_auto_join_if_ready(message: types.Message, queue_text: str) -> 
             rule.target_pos
         )
         if inserted:
-            complete_or_cancel_rule(message.message_id)
+            complete_or_cancel_rule(message.chat.id, message.message_id)
             return updated_text
         return queue_text
 
-    complete_or_cancel_rule(message.message_id)
+    complete_or_cancel_rule(message.chat.id, message.message_id)
     return queue_text
 
 
@@ -163,7 +163,7 @@ async def _apply_queue_action(
     already_in_text: str = None,
     status_map: dict = None
 ):
-    lock = get_lock(callback.message.message_id)
+    lock = get_lock(callback.message.chat.id, callback.message.message_id)
     async with lock:
         current_text = callback.message.text
         new_text, status_code = await operation(current_text)
@@ -181,7 +181,7 @@ async def _apply_queue_action(
             if client_service.queue_contains_user(
                 new_text, callback.from_user.first_name, callback.from_user.username
             ):
-                complete_or_cancel_rule(callback.message.message_id)
+                complete_or_cancel_rule(callback.message.chat.id, callback.message.message_id)
 
         new_text = await _apply_auto_join_if_ready(callback.message, new_text)
         ok = await _edit_queue_with_retry(callback.message, new_text)

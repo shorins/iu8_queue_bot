@@ -37,7 +37,7 @@ async def wait_for_queue_launch(start_dt: datetime, chat_id: int, queue_id: int,
         pass
 
     await sql_post_queue_msg_id(queue_id, msg.message_id)
-    register_pending_rule(msg.message_id, chat_id, message_thread_id)
+    register_pending_rule(chat_id, msg.message_id, message_thread_id)
 
 
 def parse_to_datetime(date: datetime, text: str) -> datetime:

@@ -3,7 +3,7 @@ import os
 import random
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 
 @dataclass
@@ -34,33 +34,41 @@ AUTO_JOIN_TTL_HOURS = int(os.getenv("AUTO_JOIN_TTL_HOURS", "24") or "24")
 if AUTO_JOIN_MIN_POS > AUTO_JOIN_MAX_POS:
     AUTO_JOIN_MIN_POS, AUTO_JOIN_MAX_POS = AUTO_JOIN_MAX_POS, AUTO_JOIN_MIN_POS
 
-_message_locks: Dict[int, asyncio.Lock] = {}
-_pending_rules: Dict[int, PendingAutoJoin] = {}
+_message_locks: Dict[Tuple[int, int], asyncio.Lock] = {}
+_pending_rules: Dict[Tuple[int, int], PendingAutoJoin] = {}
 
 
 def cleanup_expired_rules() -> None:
     now = datetime.utcnow()
     ttl_delta = timedelta(hours=AUTO_JOIN_TTL_HOURS)
     expired_ids = [
-        message_id
-        for message_id, rule in _pending_rules.items()
+        key
+        for key, rule in _pending_rules.items()
         if now - rule.created_at >= ttl_delta
     ]
-    for message_id in expired_ids:
-        _pending_rules.pop(message_id, None)
-        _message_locks.pop(message_id, None)
+    for key in expired_ids:
+        _pending_rules.pop(key, None)
+
+    for key, lock in list(_message_locks.items()):
+        if key not in _pending_rules and not lock.locked():
+            _message_locks.pop(key, None)
 
 
-def get_lock(message_id: int) -> asyncio.Lock:
+def _make_key(chat_id: int, message_id: int) -> Tuple[int, int]:
+    return chat_id, message_id
+
+
+def get_lock(chat_id: int, message_id: int) -> asyncio.Lock:
     cleanup_expired_rules()
-    lock = _message_locks.get(message_id)
+    key = _make_key(chat_id, message_id)
+    lock = _message_locks.get(key)
     if lock is None:
         lock = asyncio.Lock()
-        _message_locks[message_id] = lock
+        _message_locks[key] = lock
     return lock
 
 
-def register_pending_rule(message_id: int, chat_id: int, message_thread_id: Optional[int]) -> None:
+def register_pending_rule(chat_id: int, message_id: int, message_thread_id: Optional[int]) -> None:
     cleanup_expired_rules()
     if not AUTO_JOIN_ENABLED:
         return
@@ -69,7 +77,7 @@ def register_pending_rule(message_id: int, chat_id: int, message_thread_id: Opti
     if not AUTO_JOIN_USER_FIRST_NAME or not AUTO_JOIN_USER_USERNAME:
         return
     target_pos = random.randint(AUTO_JOIN_MIN_POS, AUTO_JOIN_MAX_POS)
-    _pending_rules[message_id] = PendingAutoJoin(
+    _pending_rules[_make_key(chat_id, message_id)] = PendingAutoJoin(
         chat_id=chat_id,
         target_pos=target_pos,
         message_thread_id=message_thread_id,
@@ -78,11 +86,10 @@ def register_pending_rule(message_id: int, chat_id: int, message_thread_id: Opti
     )
 
 
-def get_pending_rule(message_id: int) -> Optional[PendingAutoJoin]:
+def get_pending_rule(chat_id: int, message_id: int) -> Optional[PendingAutoJoin]:
     cleanup_expired_rules()
-    return _pending_rules.get(message_id)
+    return _pending_rules.get(_make_key(chat_id, message_id))
 
 
-def complete_or_cancel_rule(message_id: int) -> None:
-    _pending_rules.pop(message_id, None)
-    _message_locks.pop(message_id, None)
+def complete_or_cancel_rule(chat_id: int, message_id: int) -> None:
+    _pending_rules.pop(_make_key(chat_id, message_id), None)
