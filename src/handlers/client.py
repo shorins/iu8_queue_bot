@@ -3,11 +3,19 @@ import asyncio
 
 from aiogram import types, Dispatcher
 from aiogram.dispatcher.filters import Text
-from aiogram.utils.exceptions import RetryAfter
+from aiogram.utils.exceptions import RetryAfter, MessageNotModified
 
 from create_bot import dp, bot
 from keyboards.client_kb import main_kb, queue_inl_kb, ABOUT_DEV_TEXT, HELP_TEXT
 from services import client_service
+from services.queue_runtime import (
+    AUTO_JOIN_USER_FIRST_NAME,
+    AUTO_JOIN_USER_ID,
+    AUTO_JOIN_USER_USERNAME,
+    complete_or_cancel_rule,
+    get_lock,
+    get_pending_rule,
+)
 
 
 async def start_handler(message: types.Message):
@@ -108,97 +116,126 @@ async def flood_handler(update: types.Update, exception: RetryAfter):
     await update.message.answer(f"Не так быстро! Подождите {exception.timeout} секунд")
 
 
+async def _edit_queue_with_retry(message: types.Message, text: str, retries: int = 2) -> bool:
+    for _ in range(retries):
+        try:
+            await message.edit_text(text=text, reply_markup=queue_inl_kb)
+            return True
+        except MessageNotModified:
+            return True
+        except RetryAfter as e:
+            await asyncio.sleep(e.timeout)
+        except Exception:
+            await asyncio.sleep(0.1)
+    return False
+
+
+async def _apply_auto_join_if_ready(message: types.Message, queue_text: str) -> str:
+    rule = get_pending_rule(message.message_id)
+    if rule is None:
+        return queue_text
+
+    if rule.done:
+        complete_or_cancel_rule(message.message_id)
+        return queue_text
+
+    if not client_service.queue_contains_user(
+        queue_text, AUTO_JOIN_USER_FIRST_NAME, AUTO_JOIN_USER_USERNAME
+    ):
+        updated_text, inserted = client_service.maybe_insert_user_at_position(
+            queue_text,
+            AUTO_JOIN_USER_FIRST_NAME,
+            AUTO_JOIN_USER_USERNAME,
+            rule.target_pos
+        )
+        if inserted:
+            complete_or_cancel_rule(message.message_id)
+            return updated_text
+        return queue_text
+
+    complete_or_cancel_rule(message.message_id)
+    return queue_text
+
+
+async def _apply_queue_action(
+    callback: types.CallbackQuery,
+    operation,
+    already_in_text: str = None,
+    status_map: dict = None
+):
+    lock = get_lock(callback.message.message_id)
+    async with lock:
+        current_text = callback.message.text
+        new_text, status_code = await operation(current_text)
+        if status_code != client_service.STATUS_OK:
+            if status_code == client_service.STATUS_ALREADY_IN and already_in_text:
+                await callback.answer(already_in_text)
+                return
+            if status_map and status_code in status_map:
+                await callback.answer(status_map[status_code])
+                return
+            await callback.answer("❕ Что-то пошло не так.")
+            return
+
+        if callback.from_user.id == AUTO_JOIN_USER_ID:
+            if client_service.queue_contains_user(
+                new_text, callback.from_user.first_name, callback.from_user.username
+            ):
+                complete_or_cancel_rule(callback.message.message_id)
+
+        new_text = await _apply_auto_join_if_ready(callback.message, new_text)
+        ok = await _edit_queue_with_retry(callback.message, new_text)
+        if not ok:
+            await callback.answer("❕ Не удалось обновить очередь, попробуйте ещё раз.")
+
+
 async def sign_in_queue_handler(callback: types.CallbackQuery):
     user = callback.from_user
-    done, _ = await asyncio.wait(
-        (client_service.add_queuer_text(callback.message.text, user.first_name, user.username),)
+    await _apply_queue_action(
+        callback,
+        lambda txt: client_service.add_queuer_text(txt, user.first_name, user.username),
+        already_in_text="❕ Вы уже в очереди."
     )
-    for future in done:
-        new_text, status_code = future.result()
-        if status_code != client_service.STATUS_OK:
-            if status_code == client_service.STATUS_ALREADY_IN:
-                await callback.answer("❕ Вы уже в очереди.")
-                return
-        await asyncio.wait((callback.message.edit_text(text=new_text, reply_markup=queue_inl_kb),))
 
 
 async def sign_out_queue_handler(callback: types.CallbackQuery):
     user = callback.from_user
-    done, _ = await asyncio.wait(
-        (client_service.delete_queuer_text(callback.message.text, user.first_name, user.username),)
+    await _apply_queue_action(
+        callback,
+        lambda txt: client_service.delete_queuer_text(txt, user.first_name, user.username),
+        status_map={
+            client_service.STATUS_NO_QUEUERS: "❕ В очереди ещё нет участников.",
+            client_service.STATUS_NOT_QUEUER: f"❕ @{callback.from_user.username} ещё не участник очереди."
+        }
     )
-
-    for future in done:
-        new_text, status_code = future.result()
-        if status_code != client_service.STATUS_OK:
-            if status_code == client_service.STATUS_NO_QUEUERS:
-                await callback.answer("❕ В очереди ещё нет участников.")
-                return
-            if status_code == client_service.STATUS_NOT_QUEUER:
-                await callback.answer(f"❕ @{callback.from_user.username} ещё не участник очереди.")
-                return
-
-        await asyncio.wait((callback.message.edit_text(text=new_text, reply_markup=queue_inl_kb),))
 
 
 async def skip_ahead_handler(callback: types.CallbackQuery):
-    new_text, status_code = str(), -1
-
     user = callback.from_user
-    done, _ = await asyncio.wait(
-        (client_service.skip_ahead(callback.message.text, user.first_name, user.username),)
+    await _apply_queue_action(
+        callback,
+        lambda txt: client_service.skip_ahead(txt, user.first_name, user.username),
+        status_map={
+            client_service.STATUS_NO_QUEUERS: "❕ В очереди ещё нет участников.",
+            client_service.STATUS_ONE_QUEUER: "❕ В очереди только один участник.",
+            client_service.STATUS_NOT_QUEUER: "❕ Вы ещё не участник очереди.",
+            client_service.STATUS_NO_AFTER: "❕ Вы крайний в очереди."
+        }
     )
-
-    for future in done:
-        new_text, status_code = future.result()
-
-    if status_code != client_service.STATUS_OK:
-        if status_code == client_service.STATUS_NO_QUEUERS:
-            await callback.answer("❕ В очереди ещё нет участников.")
-            return
-        if status_code == client_service.STATUS_ONE_QUEUER:
-            await callback.answer("❕ В очереди только один участник.")
-            return
-        if status_code == client_service.STATUS_NOT_QUEUER:
-            await callback.answer("❕ Вы ещё не участник очереди.")
-            return
-        if status_code == client_service.STATUS_NO_AFTER:
-            await callback.answer("❕ Вы крайний в очереди.")
-            return
-        await callback.answer("❕ Что-то пошло не так.")
-        return
-
-    await callback.message.edit_text(text=new_text, reply_markup=queue_inl_kb)
 
 
 async def push_tail_handler(callback: types.CallbackQuery):
-    new_text, status_code = str(), -1
-
     user = callback.from_user
-    done, _ = await asyncio.wait(
-        (client_service.push_tail(callback.message.text, user.first_name, user.username),)
+    await _apply_queue_action(
+        callback,
+        lambda txt: client_service.push_tail(txt, user.first_name, user.username),
+        status_map={
+            client_service.STATUS_NO_QUEUERS: "❕ В очереди ещё нет участников.",
+            client_service.STATUS_ONE_QUEUER: "❕ В очереди только один участник.",
+            client_service.STATUS_NOT_QUEUER: "❕ Вы ещё не участник очереди.",
+            client_service.STATUS_NO_AFTER: "❕ Вы крайний в очереди."
+        }
     )
-
-    for future in done:
-        new_text, status_code = future.result()
-
-    if status_code != client_service.STATUS_OK:
-        if status_code == client_service.STATUS_NO_QUEUERS:
-            await callback.answer("❕ В очереди ещё нет участников.")
-            return
-        if status_code == client_service.STATUS_ONE_QUEUER:
-            await callback.answer("❕ В очереди только один участник.")
-            return
-        if status_code == client_service.STATUS_NOT_QUEUER:
-            await callback.answer("❕ Вы ещё не участник очереди.")
-            return
-        if status_code == client_service.STATUS_NO_AFTER:
-            await callback.answer("❕ Вы крайний в очереди.")
-            return
-        await callback.answer("❕ Что-то пошло не так.")
-        return
-
-    await callback.message.edit_text(text=new_text, reply_markup=queue_inl_kb)
 
 
 async def get_file_id_handler(message: types.Message):

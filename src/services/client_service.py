@@ -10,6 +10,42 @@ STATUS_NOT_QUEUER = 4
 STATUS_NO_AFTER = 5
 
 
+def queue_contains_user(queue_text: str, first_name: str, username: str) -> bool:
+    lines = queue_text.split('\n')
+    match_str = f"{first_name} (@{username})"
+    for i in range(1, len(lines)):
+        if lines[i].rfind(match_str) != -1:
+            return True
+    return False
+
+
+def maybe_insert_user_at_position(
+    queue_text: str,
+    first_name: str,
+    username: str,
+    target_pos: int
+) -> Tuple[str, bool]:
+    lines = queue_text.split('\n')
+    if queue_contains_user(queue_text, first_name, username):
+        return queue_text, False
+
+    queue_size = len(lines) - 1
+    if queue_size < target_pos - 1:
+        return queue_text, False
+
+    insert_at = max(1, min(target_pos, queue_size + 1))
+    match_str = f"{first_name} (@{username})"
+    lines.insert(insert_at, f"{insert_at}. {match_str}")
+
+    for i in range(insert_at + 1, len(lines)):
+        prefix_end = lines[i].find(". ")
+        if prefix_end == -1:
+            continue
+        lines[i] = f"{i}. {lines[i][prefix_end + 2:]}"
+
+    return '\n'.join(lines), True
+
+
 async def add_queuer_text(old_text: str, first_name: str, username: str) -> Tuple[str, int]:
     lines = old_text.split('\n')
 
